@@ -84,6 +84,9 @@ interface VoiceConversationOptions {
   /** Awaited right before the mic is opened. Used to let the wake-word listener
    *  fully release the capture device first, so the two never contend. */
   beforeMicOpen?: () => Promise<void> | void
+  /** The agent the call was pinned to when it started (null: none pinned, the scope's owner), or
+   *  false once the composer no longer resolves to it: that call is ending, so it starts nothing. */
+  callOwner?: () => false | null | OwnerScope
 }
 
 /**
@@ -211,7 +214,6 @@ const VOICE_PROMPT_POLL_MS = 300
 /** A reply is coming out of the speakers right now, not muted for a talk-over (voice-barge-in). */
 const replyAudible = () => isVoiceReplyAudible()
 
-
 /** A call always talks back ("Read replies aloud" governs typed chats only, Teknium ruling). Only
  *  an agent with no usable voice (text_to_speech unavailable) turns this call text-only, and the
  *  call says so once, with the fix one click away, never a silently text-only call. */
@@ -226,7 +228,7 @@ function whenCallCannotSpeak(call: { current: Conversation | null }): void {
     .then(config => {
       if (call.current === conversation && config?.tts.available === false) {
         conversation.speaks = false
-        reportVoiceSpeechUnavailable()
+        reportVoiceSpeechUnavailable(conversation.owner)
       }
     })
     .catch(() => undefined)
@@ -249,7 +251,8 @@ export function useVoiceConversation({
   consumePendingResponse,
   parkText,
   focusInput,
-  beforeMicOpen
+  beforeMicOpen,
+  callOwner
 }: VoiceConversationOptions) {
   const { t } = useI18n()
   const voiceCopy = t.notifications.voice
@@ -392,17 +395,20 @@ export function useVoiceConversation({
     statusRef.current = status
   }, [status])
 
-  // The sentence-by-sentence fallback polls the pending reply on a timer; it
-  // must not outlive the session or the hook (a stray tick after unmount hits
-  // a torn-down window).
+  // The sentence-by-sentence fallback and the acknowledgement gate poll on timers; neither may
+  // outlive the hook (a stray tick hits a torn-down window, and an armed gate unmounted mid-turn
+  // would still say "Checking that now." and later progress lines from a closed composer).
   const cancelFallbackPollRef = useRef<(() => void) | null>(null)
-
-  useEffect(() => () => cancelFallbackPollRef.current?.(), [])
 
   useEffect(
     () => () => {
+      cancelFallbackPollRef.current?.()
+      ackGate.reset()
       const conversation = conversationRef.current
       conversationRef.current = null
+      // A reply still starting (live stream lookup, sentence fallback) checks this id after each
+      // await: clear it so nothing begins speaking from an unmounted composer.
+      responseIdRef.current = null
       takeRef.current?.cancel()
       bargeTakeRef.current?.cancel()
       listener.releaseMic()
@@ -411,7 +417,7 @@ export function useVoiceConversation({
         void syncSttLease(VOICE_INPUT_LEASE, false, conversation.owner)
       }
     },
-    [listener]
+    [ackGate, listener]
   )
 
   const clearTurnTimeout = () => {
@@ -755,6 +761,8 @@ export function useVoiceConversation({
           onFatalError?.()
         },
         onMeterFailure: () => void handleTurn(),
+        // The OS ended the capture: close the turn with what was heard; the next listen opens a fresh stream.
+        onCaptureEnded: () => void handleTurn(),
         onSilence: () => void handleTurn()
       })
 
@@ -1440,7 +1448,7 @@ export function useVoiceConversation({
     [ackGate, awaitFallbackSpeech, ensureBargeMonitor, feedSpeechSession, settleAfterSpeech, timing]
   )
 
-  const start = useCallback(async () => {
+  const start = useCallback(async (pinned: false | null | OwnerScope = null) => {
     if (!onTranscribeAudio) {
       notify({
         kind: 'warning',
@@ -1449,6 +1457,13 @@ export function useVoiceConversation({
       })
       onFatalError?.()
 
+      return
+    }
+
+    // `pinned` is the call's owner (`callOwner`). False: the composer already left that agent (in
+    // the same tick), the call is ending, and nothing of it, not even the warm-up, may reach the
+    // agent shown now.
+    if (pinned === false) {
       return
     }
 
@@ -1461,12 +1476,12 @@ export function useVoiceConversation({
     clearVoiceSpeechFailure()
     // A fresh conversation: its owner is resolved now and kept to the end.
     // Replacing the ref also fences any continuation of a previous one.
-    const owner = resolveOwnerNow(ownerRef.current)
+    const owner = resolveOwnerNow(pinned ?? ownerRef.current)
     conversationRef.current = { owner, speaks: true, warmup: Promise.resolve() }
     stopPendingRef.current = false
     listener.probeStreaming(owner)
     whenCallCannotSpeak(conversationRef)
-    void warmVoiceAcks([voiceCopy.ackCode, voiceCopy.ackDefault, voiceCopy.ackWeb], ownerRef.current, { fresh: true })
+    void warmVoiceAcks([voiceCopy.ackCode, voiceCopy.ackDefault, voiceCopy.ackWeb], owner, { fresh: true })
 
     pendingStartRef.current = true
     await startListening()
@@ -1727,7 +1742,7 @@ export function useVoiceConversation({
   // eslint-disable-next-line hermes-desktop/no-atom-mirrored-ref -- legitimate non-atom ref write (see eslint rule comment)
   useEffect(() => {
     if (enabled && !wasEnabledRef.current) {
-      void start()
+      void start(callOwner?.() ?? null)
     }
 
     if (!enabled && wasEnabledRef.current) {
@@ -1735,7 +1750,7 @@ export function useVoiceConversation({
     }
 
     wasEnabledRef.current = enabled
-  }, [enabled, end, start])
+  }, [callOwner, enabled, end, start])
 
   return { end, levelStore, liveTranscript: listener.liveTranscript, muted, start, status, stopTurn, toggleMute }
 }
